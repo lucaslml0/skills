@@ -41,8 +41,17 @@ python3 ~/workspace/custom-connectors/custom.instabox/bin/instabox.py resume and
 
 The key lives in the secure connection; never put a key, token, or SSH
 access string in a script, skill, commit, or log. An SSH command may be
-supplied by the user at run time as an alternative transport. Leave the
-box running after a run; do not suspend it unless the owner asks.
+supplied by the user at run time as an alternative transport.
+
+Power-cycle rule (owner, 2026-12-12): scheduled box work turns the
+machine on before use and suspends it via the API after use. The script
+does this with `--power-cycle`: resume if suspended, start if stopped,
+leave if already running, poll `get` until `state` is `running`; after
+the result is retrieved (success or failure, never while a publish is
+in flight) call `suspend` through the helper and poll until `state` is
+`suspended`. Even a machine that was already running gets suspended
+after a power-cycle run. Without `--power-cycle` the box is left as
+found; dry-run never touches box power.
 
 ## Install and connect
 
@@ -84,18 +93,24 @@ for one JSON result. A package directory holds `article.md`,
 python3 scripts/publish_x_article.py --package-dir runs/2026-12-13/my-article --dry-run
 
 # Doctor + Articles login check on the box. Creates no draft.
-python3 scripts/publish_x_article.py --check --machine android
+# --power-cycle: turn the box on first, suspend it via API after.
+python3 scripts/publish_x_article.py --check --machine android --power-cycle
 
 # Fill, publish, share post, Reply 1. Refuses an already-published
-# package unless --force.
+# package unless --force. This is the daily cron form.
 python3 scripts/publish_x_article.py --package-dir runs/2026-12-13/my-article \
-  --publish --machine android --ledger draft_ledger.csv
+  --publish --machine android --power-cycle --ledger draft_ledger.csv
 ```
 
 Options: `--session xarticle`, `--handle MingluL19015`,
 `--instabox-helper PATH`, `--ssh 'ssh -p 2222 user@host'` (user-supplied
 transport instead of the exec API), `--no-share`, `--no-reply`,
-`--timeout SECONDS`. Validation enforces title at most 100 chars, share
+`--timeout SECONDS`, `--power-cycle`, `--power-timeout SECONDS`
+(default 300, wait for `running`/`suspended`). The result JSON carries a
+`power_cycle` object with `initial_state`, `power_on_action`
+(`resume`/`start`/`none_already_running`), state `transitions`,
+`suspended` true/false and `final_state`; a failed suspend makes the
+exit code nonzero without masking the publish result. Validation enforces title at most 100 chars, share
 post exactly 3 lines with zero external links, Reply exactly 1 link, and
 strips `[IMAGE_...]` marker lines from the body. The result JSON carries
 `status`, `draft_id`, `article_url`, `share_url`, `reply_url`,
@@ -167,9 +182,10 @@ the title and handle, and the Published tab lists it, before sharing. On
 any unknown outcome stop and inspect state; never click Publish again
 blindly.
 
-Then the share post and Reply 1 (below). Close the session, leave the
-box running, update the draft ledger with draft id and all three URLs in
-the same run.
+Then the share post and Reply 1 (below). Close the session, update the
+draft ledger with draft id and all three URLs in the same run. On a
+power-cycle run the script then suspends the box via the API and verifies
+`suspended`; manual runs without `--power-cycle` leave the box as found.
 
 Still unverified, do not claim as working: toolbar formatting via
 OpenCLI clicks, the link dialog, inline media insert, cover file upload,
@@ -237,5 +253,6 @@ retype it if it is gone.
   on your own.
 - On any unknown outcome, stop, inspect state, and do not retry a write
   blindly. A wedged tab means a fresh session.
-- End with `opencli browser close --session <name>` and leave the box
-  running unless the owner asks to suspend it.
+- End with `opencli browser close --session <name>`. Scheduled runs use
+  `--power-cycle`, so the box is suspended via the API after use; manual
+  runs without it leave the box as found.

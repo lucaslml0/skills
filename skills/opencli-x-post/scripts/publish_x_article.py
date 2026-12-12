@@ -19,8 +19,13 @@ Modes: ``--dry-run`` (local validation only, no X touch), ``--check``
 
 No credential is read or stored here. The Instabox key stays in the secure
 connection behind the helper; an SSH command, if used, is supplied by the
-user at run time and never hardcoded. The box is left running; suspending
-is intentionally not implemented.
+user at run time and never hardcoded. Without ``--power-cycle`` the box is
+left as found. With ``--power-cycle`` (the daily cron rule, owner
+2026-12-12) the machine is turned on before box work -- resume if
+suspended, start if stopped, leave if running, poll until ``running`` --
+and suspended via the Instabox API after the result is retrieved, on
+success or failure, then polled until ``suspended``. Dry-run never
+touches the box or its power state.
 """
 
 import argparse
@@ -308,6 +313,94 @@ def ship_and_run(transport, payload, timeout_secs):
     )
 
 
+# --------------------------------------------------------------------------
+# Power cycle: turn the machine on before use, suspend it after use
+# --------------------------------------------------------------------------
+
+def helper_call(helper, *argv, timeout=90):
+    cmd = [sys.executable, str(Path(helper).expanduser())] + list(argv)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"instabox helper {' '.join(argv[:2])} failed rc={proc.returncode}: "
+            f"{(proc.stdout + proc.stderr)[-800:]}"
+        )
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {"raw": proc.stdout.strip()}
+
+
+def machine_state(helper, machine):
+    data = helper_call(helper, "get", machine)
+    record = data.get("machine", data) if isinstance(data, dict) else {}
+    return record.get("state"), record
+
+
+def wait_machine_state(helper, machine, want, timeout_secs, power):
+    deadline = time.time() + timeout_secs
+    state = None
+    while True:
+        state, _ = machine_state(helper, machine)
+        if state and (not power["transitions"] or power["transitions"][-1] != state):
+            power["transitions"].append(state)
+        if state == want:
+            return state
+        if time.time() >= deadline:
+            raise RuntimeError(
+                f"machine {machine} did not reach state {want!r} within "
+                f"{timeout_secs}s (last state {state!r}, "
+                f"transitions {power['transitions']})"
+            )
+        time.sleep(5)
+
+
+def power_on(args, power):
+    state, record = machine_state(args.instabox_helper, args.machine)
+    power["initial_state"] = state
+    power["machine_id"] = record.get("id")
+    if state:
+        power["transitions"].append(state)
+    if state == "running":
+        power["power_on_action"] = "none_already_running"
+    elif state == "suspended":
+        power["power_on_action"] = "resume"
+        helper_call(args.instabox_helper, "resume", args.machine)
+    elif state == "stopped":
+        power["power_on_action"] = "start"
+        helper_call(args.instabox_helper, "start", args.machine)
+    else:
+        # Unknown/transitional state: wait first, it may settle to running.
+        power["power_on_action"] = f"wait_from_{state}"
+    wait_machine_state(
+        args.instabox_helper, args.machine, "running", args.power_timeout, power
+    )
+    power["running_before_work"] = True
+
+
+def power_off(args, power):
+    """Suspend after use. Never raises; records outcome in power dict."""
+    try:
+        state, _ = machine_state(args.instabox_helper, args.machine)
+        if state and (not power["transitions"] or power["transitions"][-1] != state):
+            power["transitions"].append(state)
+        if state != "suspended":
+            helper_call(args.instabox_helper, "suspend", args.machine)
+            wait_machine_state(
+                args.instabox_helper, args.machine, "suspended",
+                args.power_timeout, power,
+            )
+        power["suspended"] = True
+        power["final_state"] = "suspended"
+    except Exception as exc:  # report, do not mask the main result
+        power["suspended"] = False
+        power["suspend_error"] = f"{type(exc).__name__}: {exc}"
+        try:
+            power["final_state"], _ = machine_state(args.instabox_helper, args.machine)
+        except Exception:
+            power["final_state"] = None
+
+
 def local_main(args):
     mode = "publish" if args.publish else "check" if args.check else "dry-run"
     result = {"status": mode, "mode": mode, "incidents": []}
@@ -331,6 +424,11 @@ def local_main(args):
 
     if mode == "dry-run":
         result["status"] = "dry_run_ok"
+        if args.power_cycle:
+            result["power_cycle"] = {
+                "enabled": True, "machine": args.machine,
+                "touched": False, "note": "dry-run never touches box power",
+            }
         if result.get("already_published"):
             result["incidents"].append(
                 "package already published; --publish would refuse without --force"
@@ -351,16 +449,58 @@ def local_main(args):
         "want_share": not args.no_share,
         "want_reply": not args.no_reply,
     }
-    transport = Transport(args.machine, args.instabox_helper, args.ssh)
-    box_result = ship_and_run(transport, payload, args.timeout)
-    result.update(box_result)
-    result["mode"] = mode
-    if mode == "publish" and result.get("article_url") and args.ledger:
-        update_ledger(args.ledger, pkg, result)
-        result["ledger_updated"] = args.ledger
+    power = None
+    if args.power_cycle:
+        power = {
+            "enabled": True,
+            "machine": args.machine,
+            "initial_state": None,
+            "power_on_action": None,
+            "running_before_work": False,
+            "transitions": [],
+            "suspended": None,
+            "final_state": None,
+        }
+        result["power_cycle"] = power
+    try:
+        if power is not None:
+            power_on(args, power)
+        transport = Transport(args.machine, args.instabox_helper, args.ssh)
+        box_result = ship_and_run(transport, payload, args.timeout)
+        result.update(box_result)
+        result["mode"] = mode
+        if power is not None:
+            result["power_cycle"] = power
+        if mode == "publish" and result.get("article_url") and args.ledger:
+            update_ledger(args.ledger, pkg, result)
+            result["ledger_updated"] = args.ledger
+    except Exception as exc:
+        # Outcome may be unknown (e.g. runner timeout): record exact state,
+        # never retry a write here. Power-off still runs in finally, after
+        # this state is captured in the result.
+        result["status"] = "error"
+        result["mode"] = mode
+        result.setdefault("errors", []).append(f"{type(exc).__name__}: {exc}")
+        result["incidents"].append(
+            "box work failed or outcome unknown; inspect X Drafts/Published/"
+            "profile and the on-box runner log before any retry"
+        )
+        if power is not None:
+            result["power_cycle"] = power
+    finally:
+        if power is not None:
+            # Only after the result above is retrieved/recorded, never while
+            # a publish is still in flight.
+            power_off(args, power)
+            result["power_cycle"] = power
+            if power.get("suspended"):
+                result["box_left_running"] = False
     print(json.dumps(result, ensure_ascii=False, indent=2))
     ok_statuses = {"check_ok", "published", "published_no_share"}
-    return 0 if result.get("status") in ok_statuses else 1
+    ok = result.get("status") in ok_statuses
+    if power is not None and not power.get("suspended"):
+        ok = False
+    return 0 if ok else 1
 
 
 # --------------------------------------------------------------------------
@@ -792,6 +932,13 @@ def main(argv=None):
                         help="publish even if the package looks already published")
     parser.add_argument("--timeout", type=int, default=900,
                         help="seconds to wait for the on-box runner")
+    parser.add_argument("--power-cycle", action="store_true",
+                        help="turn machine on before box work (resume if "
+                             "suspended, start if stopped) and suspend it "
+                             "via the Instabox API after use, success or "
+                             "failure; check/publish only, dry-run untouched")
+    parser.add_argument("--power-timeout", type=int, default=300,
+                        help="seconds to wait for running/suspended states")
     parser.add_argument("--on-box", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--payload-file", help=argparse.SUPPRESS)
     parser.add_argument("--result-file", help=argparse.SUPPRESS)
