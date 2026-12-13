@@ -31,6 +31,7 @@ touches the box or its power state.
 import argparse
 import base64
 import csv
+import gzip
 import hashlib
 import json
 import os
@@ -215,10 +216,13 @@ def update_ledger(ledger_path, pkg, result):
 # --------------------------------------------------------------------------
 
 BOOTSTRAP = (
-    "import base64,hashlib,json,os,subprocess,sys;"
+    "import base64,gzip,hashlib,json,os,subprocess,sys;"
     "run_dir,script_b64,payload_b64=sys.argv[1],sys.argv[2],sys.argv[3];"
     "os.makedirs(run_dir,exist_ok=True);"
-    "script=base64.b64decode(script_b64);payload=base64.b64decode(payload_b64);"
+    # Gzip before base64: the plain script crossed the exec API request"
+    # size limit on 2026-12-13 (HTTP 400) once it grew past ~50KB.
+    "script=gzip.decompress(base64.b64decode(script_b64));"
+    "payload=gzip.decompress(base64.b64decode(payload_b64));"
     "sp=os.path.join(run_dir,'publish_x_article.py');"
     "pp=os.path.join(run_dir,'payload.json');"
     "open(sp,'wb').write(script);open(pp,'wb').write(payload);"
@@ -288,8 +292,8 @@ def ship_and_run(transport, payload, timeout_secs):
     payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     out = transport.run_argv([
         "python3", "-c", BOOTSTRAP, run_dir,
-        base64.b64encode(script_bytes).decode(),
-        base64.b64encode(payload_bytes).decode(),
+        base64.b64encode(gzip.compress(script_bytes)).decode(),
+        base64.b64encode(gzip.compress(payload_bytes)).decode(),
     ])
     started = json.loads(out.strip().splitlines()[-1])
     if started.get("script_sha256") != payload["transport"]["script_sha256"]:
@@ -638,6 +642,241 @@ def check_login(cli, handle):
             "drafts_list": "Your drafts live here" in snapshot or "Drafts" in snapshot}
 
 
+WORD_COUNT_LABEL_RE = re.compile(r"([\d][\d,]*)\s+words?\b", re.I)
+
+
+def editor_word_counts(snapshot):
+    """All '<n> words' labels in a page snapshot, as ints."""
+    counts = []
+    for raw in WORD_COUNT_LABEL_RE.findall(snapshot or ""):
+        try:
+            counts.append(int(raw.replace(",", "")))
+        except ValueError:
+            pass
+    return counts
+
+
+def word_count_matches(snapshot, expected_words):
+    tolerance = max(5, round(expected_words * 0.02))
+    return any(
+        abs(count - expected_words) <= tolerance
+        for count in editor_word_counts(snapshot)
+    )
+
+
+def body_preview_snippet(body):
+    """A distinctive plain-text snippet a Drafts-list preview would show."""
+    for line in body.splitlines():
+        text = line.strip().lstrip("#").strip()
+        if len(text) >= 25:
+            return text[:40]
+    return body.strip()[:40]
+
+
+def autosave_proof(snapshot, pkg, body_ok, in_drafts_list=False):
+    """Which autosave proof a snapshot carries, or None.
+
+    The literal 'Last saved' label is not always rendered in the current
+    UI: on 2026-12-13 it never appeared while the draft had in fact
+    persisted across suspend/resume (1,246 words, correct title in the
+    Drafts list). Accept, in order: the Last saved label, an editor
+    word-count label matching the expected body, or (only when looking
+    at the Drafts list) the draft persisting there with its title and a
+    body preview. body_ok must already be true: a matching label never
+    rescues a body that does not match the source.
+    """
+    if not body_ok:
+        return None
+    snapshot = snapshot or ""
+    if "Last saved" in snapshot:
+        return "last_saved_label"
+    if word_count_matches(snapshot, word_count(pkg["body"])):
+        return "editor_word_count"
+    if in_drafts_list and pkg["title"] in snapshot and (
+        body_preview_snippet(pkg["body"]) in snapshot
+        or word_count_matches(snapshot, word_count(pkg["body"]))
+    ):
+        return "drafts_list_persisted"
+    return None
+
+
+def publish_dialog_present(snapshot):
+    snapshot = snapshot or ""
+    return "Publish Article" in snapshot or "Everyone can reply" in snapshot
+
+
+def publish_live_evidence(url, snapshot, handle):
+    """Article URL if the page proves the article is live, else None."""
+    snapshot = snapshot or ""
+    match = ARTICLE_URL_RE.search(url or "") or ARTICLE_URL_RE.search(snapshot)
+    if match:
+        return match.group(0)
+    status_match = STATUS_URL_RE.search(url or "")
+    if status_match and status_match.group(1) == handle:
+        return f"https://x.com/{handle}/article/{status_match.group(2)}"
+    return None
+
+
+def choose_dialog_click(css_matches, dialog_present):
+    """First dialog-click method to try, or None if no dialog is open.
+
+    The CSS submit selector is preferred: on 2026-12-13 two dialog
+    Publish clicks by ref failed stale_ref (refs renumber), while
+    button[type="submit"] matched exactly one element and worked. Only
+    use it when it matches exactly one element inside a confirmed
+    Publish Article dialog; otherwise fall back to a fresh find.
+    """
+    if not dialog_present:
+        return None
+    if css_matches == 1:
+        return "css_submit_selector"
+    return "fresh_find_publish_ref"
+
+
+def wait_for_autosave(cli, pkg, result, timeout_secs=35):
+    """Poll for autosave proof; return the proof name or raise BoxError."""
+    started = time.time()
+    body_info = result["verification"]["body"]
+    proof = None
+    while True:
+        _, snapshot = cli.state()
+        body_info["editor_word_count_labels"] = editor_word_counts(snapshot)
+        proof = autosave_proof(snapshot, pkg, body_ok=True)
+        if proof or time.time() - started >= timeout_secs:
+            break
+        time.sleep(5)
+    if not proof:
+        # Last resort: the draft persisting in the Drafts list is proof
+        # autosave worked even with no label in the editor. Navigating
+        # there and back also reloads the editor from the saved draft.
+        cli.open("https://x.com/compose/articles")
+        time.sleep(3)
+        _, snapshot = cli.state()
+        proof = autosave_proof(snapshot, pkg, body_ok=True, in_drafts_list=True)
+        cli.open(
+            f"https://x.com/compose/articles/edit/{result['draft_id']}"
+        )
+        time.sleep(3)
+        if proof:
+            fresh = visible_entries(cli.find(role="textbox", name="Article body"))
+            editor_text = cli.get_text(fresh[0]["ref"]) if fresh else ""
+            if len(editor_text) < 0.97 * len(pkg["body"].rstrip()) or (
+                "[IMAGE_" in editor_text
+            ):
+                raise BoxError(
+                    "draft persisted in Drafts list but reloaded editor "
+                    f"body does not match ({len(editor_text)} chars); "
+                    "not publishing"
+                )
+            body_info["reloaded_editor_chars"] = len(editor_text)
+    body_info["autosave_proof"] = proof
+    body_info["autosave_wait_secs"] = round(time.time() - started, 1)
+    body_info["last_saved_seen"] = proof == "last_saved_label"
+    if not proof:
+        raise BoxError(
+            "no autosave proof (no 'Last saved' label, no matching editor "
+            "word count, draft not persisted in Drafts list); not publishing"
+        )
+    return proof
+
+
+def wait_publish_outcome(cli, handle, timeout_secs=20):
+    """Poll after a dialog click. Returns (article_url, url, snapshot).
+
+    article_url is set only on live evidence. Callers must not click
+    again while this is still undecided or once it is set.
+    """
+    deadline = time.time() + timeout_secs
+    url, snapshot = "", ""
+    while True:
+        try:
+            url = cli.get_url()
+        except BoxError:
+            url = ""
+        try:
+            _, snapshot = cli.state()
+        except BoxError:
+            snapshot = ""
+        article_url = publish_live_evidence(url, snapshot, handle)
+        if article_url or "Your Article is live" in snapshot:
+            return article_url, url, snapshot
+        if time.time() >= deadline:
+            return None, url, snapshot
+        time.sleep(3)
+
+
+def click_publish_dialog(cli, handle, result):
+    """Click the confirmation dialog's Publish exactly as needed.
+
+    CSS submit selector first (verified matches_n 1 inside the dialog),
+    fresh-find ref as fallback. A second click happens only if the
+    dialog is still provably open and there is no live evidence.
+    Returns (article_url, url, snapshot).
+    """
+    methods_tried = []
+    for _attempt in range(2):
+        url, snapshot = cli.state()
+        article_url = publish_live_evidence(url, snapshot, handle)
+        if article_url or "Your Article is live" in snapshot:
+            result["verification"]["publish_dialog"] = {
+                "methods_tried": methods_tried,
+                "method_used": methods_tried[-1] if methods_tried else None,
+            }
+            return article_url, url, snapshot
+        if not publish_dialog_present(snapshot):
+            break
+        css_matches = None
+        if "css_submit_selector" not in methods_tried:
+            try:
+                entries = cli.find(css='button[type="submit"]')
+                css_matches = len(visible_entries(entries))
+            except BoxError:
+                css_matches = None
+        method = choose_dialog_click(css_matches, True)
+        if method in methods_tried:
+            method = "fresh_find_publish_ref"
+        if method in methods_tried:
+            break
+        methods_tried.append(method)
+        try:
+            if method == "css_submit_selector":
+                cli.click_locator(css='button[type="submit"]')
+            else:
+                # Re-find immediately before the click; never reuse a ref.
+                dialog = visible_entries(cli.find(role="button", name="Publish"))
+                if not dialog:
+                    raise BoxError(
+                        "publish confirmation dialog has no Publish button"
+                    )
+                labelled = [e for e in dialog
+                            if (e.get("attrs") or {}).get("aria-label") == "Publish"]
+                cli.click_ref((labelled or dialog)[-1]["ref"])
+        except BoxError as exc:
+            # The click may still have submitted (navigation, stale ref
+            # after submit). Inspect outcome before any further click.
+            result["incidents"].append(
+                f"dialog click via {method} raised: {exc}; "
+                "inspecting outcome before any retry"
+            )
+        article_url, url, snapshot = wait_publish_outcome(cli, handle)
+        if article_url or "Your Article is live" in snapshot:
+            result["verification"]["publish_dialog"] = {
+                "methods_tried": methods_tried,
+                "method_used": method,
+            }
+            return article_url, url, snapshot
+        if not publish_dialog_present(snapshot):
+            # Dialog gone but no live evidence: unknown, do not click again.
+            break
+        # Dialog still open and nothing live: one more method may run.
+    result["verification"]["publish_dialog"] = {
+        "methods_tried": methods_tried,
+        "method_used": None,
+    }
+    url, snapshot = cli.state()
+    return publish_live_evidence(url, snapshot, handle), url, snapshot
+
+
 def publish_article(cli, pkg, handle, result):
     check_login(cli, handle)
     cli.click_locator(role="button", name="Write")
@@ -690,42 +929,57 @@ def publish_article(cli, pkg, handle, result):
             f"body verify failed: editor {len(editor_text)} chars vs "
             f"source {len(pkg['body'])} chars"
         )
-    if "Last saved" not in snapshot:
-        time.sleep(5)
-        _, snapshot = cli.state()
-        result["verification"]["body"]["last_saved_seen"] = "Last saved" in snapshot
-        if "Last saved" not in snapshot:
-            raise BoxError("autosave 'Last saved' never appeared; not publishing")
+    # Body text already verified above. Autosave proof may be the
+    # 'Last saved' label, a matching editor word count, or the draft
+    # persisting in the Drafts list; the label alone is not required.
+    wait_for_autosave(cli, pkg, result)
 
     publish_entries = visible_entries(cli.find(role="button", name="Publish"))
     if not publish_entries:
         raise BoxError("Publish button not found")
-    cli.click_ref(publish_entries[0]["ref"])
+    try:
+        cli.click_ref(publish_entries[0]["ref"])
+    except BoxError as exc:
+        # A stale ref must not become a blind second click: only re-find
+        # and retry if no dialog and no live evidence appeared.
+        time.sleep(2)
+        url, snapshot = cli.state()
+        if publish_dialog_present(snapshot) or publish_live_evidence(
+            url, snapshot, handle
+        ):
+            result["incidents"].append(
+                f"header Publish click raised ({exc}) but dialog/live "
+                "state followed; not clicking again"
+            )
+        else:
+            result["incidents"].append(
+                f"header Publish click raised ({exc}); re-finding once"
+            )
+            publish_entries = visible_entries(
+                cli.find(role="button", name="Publish")
+            )
+            if not publish_entries:
+                raise BoxError("Publish button not found on re-find")
+            cli.click_ref(publish_entries[0]["ref"])
     time.sleep(3)
     url, snapshot = cli.state()
-    if "Publish Article" in snapshot or "Everyone can reply" in snapshot:
-        dialog = visible_entries(cli.find(role="button", name="Publish"))
-        if not dialog:
-            raise BoxError("publish confirmation dialog has no Publish button")
-        # Dialog button carries aria-label Publish; otherwise it is the last.
-        labelled = [e for e in dialog
-                    if (e.get("attrs") or {}).get("aria-label") == "Publish"]
-        cli.click_ref((labelled or dialog)[-1]["ref"])
-        time.sleep(5)
-        url, snapshot = cli.state()
-    article_match = ARTICLE_URL_RE.search(url) or ARTICLE_URL_RE.search(snapshot)
-    if not article_match:
-        status_match = STATUS_URL_RE.search(url)
-        if status_match and status_match.group(1) == handle:
-            article_url = (f"https://x.com/{handle}/article/"
-                           f"{status_match.group(2)}")
-        else:
-            raise BoxError(
-                f"publish outcome unknown, url={url}; inspect the page "
-                "before any retry, do not click Publish again blindly"
-            )
+    if publish_dialog_present(snapshot):
+        article_url, url, snapshot = click_publish_dialog(cli, handle, result)
     else:
-        article_url = article_match.group(0)
+        article_url, url, snapshot = wait_publish_outcome(cli, handle)
+        result["verification"]["publish_dialog"] = {
+            "methods_tried": [], "method_used": None,
+            "note": "no confirmation dialog observed",
+        }
+    if not article_url:
+        # 'Your Article is live' without a URL in state: look for the
+        # article/status link once, still without clicking anything.
+        article_url = publish_live_evidence(url, snapshot, handle)
+    if not article_url:
+        raise BoxError(
+            f"publish outcome unknown, url={url}; inspect the page "
+            "before any retry, do not click Publish again blindly"
+        )
     result["article_url"] = article_url
     cli.open(article_url)
     time.sleep(3)
@@ -903,6 +1157,78 @@ def on_box_main(args):
     return 0 if result["status"] in ("check_ok", "published", "published_no_share") else 1
 
 
+def self_test():
+    """Local unit tests for autosave-proof and dialog-click logic.
+
+    No box, no X, no draft: fake state snapshots only.
+    """
+    pkg = {
+        "title": "Dec 12: x86Sim boots real iOS 27 on Linux, 85 devices, 45GB disk",
+        "body": "## 1. Title\n\n" + " ".join(["word"] * 1240) + "\n",
+    }
+    expected_words = word_count(pkg["body"])
+    cases = []
+
+    def check(name, got, want):
+        cases.append({"case": name, "got": got, "want": want, "ok": got == want})
+
+    check("last_saved_label",
+          autosave_proof("Draft Last saved just now", pkg, True),
+          "last_saved_label")
+    check("editor_word_count",
+          autosave_proof(f"Editor {expected_words:,} words Publish", pkg, True),
+          "editor_word_count")
+    check("editor_word_count_within_tolerance",
+          autosave_proof(f"{expected_words - 3} words", pkg, True),
+          "editor_word_count")
+    check("word_count_mismatch_is_no_proof",
+          autosave_proof("12 words", pkg, True), None)
+    check("no_label_no_count_is_no_proof",
+          autosave_proof("Editor Publish", pkg, True), None)
+    check("body_mismatch_never_proves",
+          autosave_proof("Last saved just now", pkg, False), None)
+    drafts_snapshot = (
+        "Your drafts live here Draft " + pkg["title"] + " "
+        + body_preview_snippet(pkg["body"])
+    )
+    check("drafts_list_persisted",
+          autosave_proof(drafts_snapshot, pkg, True, in_drafts_list=True),
+          "drafts_list_persisted")
+    check("drafts_snapshot_not_proof_in_editor",
+          autosave_proof(drafts_snapshot, pkg, True, in_drafts_list=False),
+          None)
+    check("dialog_css_submit_first",
+          choose_dialog_click(1, True), "css_submit_selector")
+    check("dialog_css_ambiguous_falls_back",
+          choose_dialog_click(2, True), "fresh_find_publish_ref")
+    check("dialog_css_missing_falls_back",
+          choose_dialog_click(0, True), "fresh_find_publish_ref")
+    check("no_dialog_no_click",
+          choose_dialog_click(1, False), None)
+    check("dialog_present_detection",
+          publish_dialog_present("Publish Article Everyone can reply"), True)
+    check("live_evidence_article_url",
+          publish_live_evidence(
+              "https://x.com/MingluL19015/article/123", "", "MingluL19015"),
+          "https://x.com/MingluL19015/article/123")
+    check("live_evidence_status_url",
+          publish_live_evidence(
+              "https://x.com/MingluL19015/status/456", "", "MingluL19015"),
+          "https://x.com/MingluL19015/article/456")
+    check("live_evidence_none_in_editor",
+          publish_live_evidence(
+              "https://x.com/compose/articles/edit/789",
+              "Publish Article", "MingluL19015"),
+          None)
+    ok = all(case["ok"] for case in cases)
+    print(json.dumps(
+        {"status": "self_test_ok" if ok else "self_test_failed",
+         "cases": cases},
+        ensure_ascii=False, indent=2,
+    ))
+    return 0 if ok else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--package-dir", help="article package directory")
@@ -925,6 +1251,9 @@ def main(argv=None):
                       help="doctor + Articles login check, creates no draft")
     mode.add_argument("--publish", action="store_true",
                       help="fill, publish, share post, Reply 1")
+    mode.add_argument("--self-test", action="store_true",
+                      help="local unit tests for autosave/dialog logic, "
+                           "no box or X touch")
     parser.add_argument("--no-share", action="store_true")
     parser.add_argument("--no-reply", action="store_true")
     parser.add_argument("--ledger", help="optional draft_ledger.csv to check/update")
@@ -943,6 +1272,8 @@ def main(argv=None):
     parser.add_argument("--payload-file", help=argparse.SUPPRESS)
     parser.add_argument("--result-file", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.self_test:
+        return self_test()
     if args.on_box:
         return on_box_main(args)
     try:

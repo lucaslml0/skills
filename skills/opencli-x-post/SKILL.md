@@ -122,9 +122,47 @@ chars, body 7,166 chars / 1,301 words / 11 sections, share 3 lines 0
 links, reply 1 link) with an already-published warning, `--publish` on
 that package refused as already published, and live `--check` returned
 `check_ok` (OpenCLI 2.1.0, extension connected, handle verified, no
-draft created). The script's publish path follows the manual flow below
-step for step but has not itself been live-run end to end yet; the first
-scripted publish should be watched.
+draft created).
+
+First scripted live publish, 2026-12-13, failed before publishing and
+taught two fixes, both now in the script. The draft was created, title
+verified, body typed in one call (6,907/6,908 chars, 11 sections, 0
+markers), then the script demanded a literal `Last saved` label that
+the current UI never rendered, although the draft had persisted across
+suspend/resume (1,246 words, correct title in the Drafts list). Manual
+fallback published that same draft; two dialog Publish clicks by ref
+failed `stale_ref`, while the CSS selector `button[type="submit"]`
+matched exactly one element and worked ("Your Article is live").
+
+Fixes: autosave proof no longer requires the `Last saved` label. The
+script polls and accepts any of the label, an editor word-count label
+matching the expected body within tolerance, or the draft persisting in
+the Drafts list with title and body preview after navigating there and
+reloading the editor (reloaded body re-verified). It records which
+proof was used as `verification.body.autosave_proof`, and still fails
+if the body text does not match or no proof appears. The confirmation
+dialog is clicked via `button[type="submit"]` first, only after
+verifying the Publish Article dialog is present and the selector
+matches exactly one visible element, with a fresh
+`find --role button --name Publish` immediately before a ref click as
+fallback; the method is recorded as
+`verification.publish_dialog.method_used`. After any dialog click the
+script waits for live evidence (article/status URL or "Your Article is
+live") before considering another click, and a second click happens
+only if the dialog is still provably open with nothing live, so it
+cannot double-publish on an unknown outcome. Transport now gzips the
+script and package before base64: the plain script crossed the exec
+API request size limit (HTTP 400) once it grew past ~50KB.
+
+`--self-test` runs local unit tests for the autosave-proof and
+dialog-click logic against fake state snapshots, no box or X touch.
+Re-tested 2026-12-13 after the fixes: self-test PASS (16 cases),
+`--dry-run` on the 2026-12-13 package PASS with already-published
+warning, `--publish` on it refused as already published, live
+`--check --machine android --power-cycle` returned `check_ok`
+(suspended -> running -> suspended, final suspended, no draft
+created). The fixed publish path itself has not been live-run yet;
+watch its first run.
 
 ## Publish an X Article: the manual flow the script encodes
 
@@ -170,13 +208,25 @@ WHOLE body in ONE `type` call into the empty editor:
   typing.
 
 Verify the editor text (length within a trailing newline of the source,
-all section headings present, zero markers) and a fresh `Last saved`
-timestamp. There is no Save button; saving is autosave only.
+all section headings present, zero markers) and autosave. There is no
+Save button; saving is autosave only. Do not require a literal
+`Last saved` label: on 2026-12-13 it never appeared while the draft
+had persisted across suspend/resume. Accept any of the label, an editor
+word-count label matching the expected body, or the draft persisting in
+the Drafts list with title and body preview after navigating there and
+reloading the editor. Still stop if the body text does not match.
 
 Click Publish. A confirmation dialog appears (audience Everyone, who can
-reply Everyone, optional caption left empty); click the dialog's Publish
-button (aria-label `Publish`, otherwise the last Publish match). Success
-shows "Your Article is live" and navigates to the public
+reply Everyone, optional caption left empty). Click the dialog's submit
+via the CSS selector `button[type="submit"]` first, after verifying the
+dialog is the Publish Article dialog and the selector matches exactly
+one element: dialog Publish clicks by ref went `stale_ref` twice on
+2026-12-13 (refs renumber), while the CSS selector matched one and
+worked. Fall back to a fresh `find --role button --name Publish`
+immediately before the click, never a reused ref. After clicking, wait
+for live evidence ("Your Article is live", article/status URL) before
+any second click; click again only if the dialog is still provably open
+with nothing live. Success navigates to the public
 `https://x.com/<handle>/article/<id>` URL. Verify the article page shows
 the title and handle, and the Published tab lists it, before sharing. On
 any unknown outcome stop and inspect state; never click Publish again
