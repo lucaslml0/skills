@@ -590,6 +590,17 @@ class OpenCLI:
         return self.run(["browser", "click", str(ref)])
 
     def click_locator(self, **locator):
+        # opencli browser click has no --css option (verified 2026-12-14:
+        # commander.unknownOption), while find --css works and returns a
+        # ref. Resolve a CSS locator through find, then click the ref.
+        if "css" in locator:
+            entries = visible_entries(self.find(**locator))
+            if len(entries) != 1:
+                raise BoxError(
+                    f"css locator {locator['css']!r} matched "
+                    f"{len(entries)} visible entries, expected 1"
+                )
+            return self.click_ref(entries[0]["ref"])
         argv = ["browser", "click"]
         for key, value in locator.items():
             argv += [f"--{key}", str(value)]
@@ -780,7 +791,7 @@ def wait_for_autosave(cli, pkg, result, timeout_secs=35):
     return proof
 
 
-def wait_publish_outcome(cli, handle, timeout_secs=20):
+def wait_publish_outcome(cli, handle, timeout_secs=45):
     """Poll after a dialog click. Returns (article_url, url, snapshot).
 
     article_url is set only on live evidence. Callers must not click
@@ -869,6 +880,36 @@ def click_publish_dialog(cli, handle, result):
             # Dialog gone but no live evidence: unknown, do not click again.
             break
         # Dialog still open and nothing live: one more method may run.
+    # Dialog gone, no live evidence on the editor page: the article may
+    # still have published (2026-12-14: editor URL never changed, but
+    # the Published tab listed it). Check there before reporting
+    # unknown; never click Publish again on this path.
+    try:
+        cli.open("https://x.com/compose/articles?tab=published")
+        time.sleep(4)
+        url, snapshot = cli.state()
+        draft_id = result.get("draft_id") or ""
+        if draft_id and f"edit/{draft_id}" in snapshot:
+            cli.open(
+                f"https://x.com/compose/articles/edit/{draft_id}"
+                "?tab=published"
+            )
+            time.sleep(4)
+            url, snapshot = cli.state()
+            article_url = publish_live_evidence(url, snapshot, handle)
+            if article_url:
+                result["verification"]["publish_dialog"] = {
+                    "methods_tried": methods_tried,
+                    "method_used": methods_tried[-1] if methods_tried else None,
+                    "recovered_via": "published_tab",
+                }
+                result["incidents"].append(
+                    "no live evidence on editor page; article found "
+                    "in Published tab, not clicking Publish again"
+                )
+                return article_url, url, snapshot
+    except BoxError as exc:
+        result["incidents"].append(f"published-tab check raised: {exc}")
     result["verification"]["publish_dialog"] = {
         "methods_tried": methods_tried,
         "method_used": None,

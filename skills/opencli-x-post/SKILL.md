@@ -143,7 +143,10 @@ proof was used as `verification.body.autosave_proof`, and still fails
 if the body text does not match or no proof appears. The confirmation
 dialog is clicked via `button[type="submit"]` first, only after
 verifying the Publish Article dialog is present and the selector
-matches exactly one visible element, with a fresh
+matches exactly one visible element. Resolve the CSS selector with
+`find --css` and click the returned ref: `opencli browser click` has
+no `--css` option (verified 2026-12-14, `commander.unknownOption`),
+while `find --css` works. Fallback is a fresh
 `find --role button --name Publish` immediately before a ref click as
 fallback; the method is recorded as
 `verification.publish_dialog.method_used`. After any dialog click the
@@ -163,6 +166,25 @@ warning, `--publish` on it refused as already published, live
 (suspended -> running -> suspended, final suspended, no draft
 created). The fixed publish path itself has not been live-run yet;
 watch its first run.
+
+Second scripted publish, 2026-12-14 (Ponytail 5): autosave proof
+`drafts_list_persisted` worked, but the dialog CSS click raised
+because `opencli browser click` has no `--css` option. The fallback
+fresh-find Publish ref click did publish, yet the editor URL never
+changed and no live evidence appeared within the wait, so the script
+reported the outcome unknown and stopped before share/reply, with no
+blind retry. Manual inspection found the article in the Published
+tab, verified it live, and posted share/reply once each, no
+duplicate. Fixes now in the script: CSS locators resolve via
+`find --css` then click the returned ref (exactly one visible match
+required); the publish-outcome wait is 45s; and if the dialog is
+gone with no live evidence on the editor page, the script checks the
+Published tab for the draft_id and recovers the article URL from
+there (`verification.publish_dialog.recovered_via: published_tab`)
+instead of reporting unknown, never clicking Publish again on that
+path. Self-test PASS (16 cases) and dry-run PASS on the 2026-12-14
+package after the fix; the fixed publish path itself has not been
+live-run yet, watch its first run.
 
 ## Publish an X Article: the manual flow the script encodes
 
@@ -222,11 +244,17 @@ via the CSS selector `button[type="submit"]` first, after verifying the
 dialog is the Publish Article dialog and the selector matches exactly
 one element: dialog Publish clicks by ref went `stale_ref` twice on
 2026-12-13 (refs renumber), while the CSS selector matched one and
-worked. Fall back to a fresh `find --role button --name Publish`
+worked. Resolve the selector with `find --css` and click the returned
+ref; `opencli browser click` has no `--css` option (2026-12-14).
+Fall back to a fresh `find --role button --name Publish`
 immediately before the click, never a reused ref. After clicking, wait
-for live evidence ("Your Article is live", article/status URL) before
-any second click; click again only if the dialog is still provably open
-with nothing live. Success navigates to the public
+up to 45s for live evidence ("Your Article is live", article/status
+URL) before any second click; click again only if the dialog is still
+provably open with nothing live. If the dialog is gone but the editor
+page shows no live evidence, check the Published tab for the draft
+before calling the outcome unknown: on 2026-12-14 the article had
+published and was listed there while the editor URL never changed.
+Never click Publish again on that path. Success navigates to the public
 `https://x.com/<handle>/article/<id>` URL. Verify the article page shows
 the title and handle, and the Published tab lists it, before sharing. On
 any unknown outcome stop and inspect state; never click Publish again
