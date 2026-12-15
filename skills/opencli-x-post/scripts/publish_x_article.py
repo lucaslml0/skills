@@ -45,7 +45,7 @@ from pathlib import Path
 
 URL_RE = re.compile(r"https?://[^\s)\"'<>]+")
 IMAGE_MARKER_RE = re.compile(r"^\s*\[IMAGE_[^\]]*\]\s*$")
-ARTICLE_URL_RE = re.compile(r"https://x\.com/([A-Za-z0-9_]+)/article/(\d+)")
+ARTICLE_URL_RE = re.compile(r"(?:https://x\.com)?/([A-Za-z0-9_]+)/article/(\d+)")
 STATUS_URL_RE = re.compile(r"(?:https://x\.com)?/([A-Za-z0-9_]+)/status/(\d+)")
 EDIT_URL_RE = re.compile(r"/compose/articles/edit/(\d+)")
 
@@ -717,15 +717,108 @@ def publish_dialog_present(snapshot):
 
 
 def publish_live_evidence(url, snapshot, handle):
-    """Article URL if the page proves the article is live, else None."""
+    """Article URL if the page proves the article is live, else None.
+
+    Snapshot links are usually relative (/handle/article/<id>), so the
+    regexes accept relative paths; only the expected handle counts.
+    A status link inside a snapshot only counts next to the live
+    banner, so unrelated status links never prove publication.
+    """
     snapshot = snapshot or ""
-    match = ARTICLE_URL_RE.search(url or "") or ARTICLE_URL_RE.search(snapshot)
-    if match:
-        return match.group(0)
+    for text in (url or "", snapshot):
+        for match in ARTICLE_URL_RE.finditer(text):
+            if match.group(1) == handle:
+                return f"https://x.com/{handle}/article/{match.group(2)}"
     status_match = STATUS_URL_RE.search(url or "")
     if status_match and status_match.group(1) == handle:
         return f"https://x.com/{handle}/article/{status_match.group(2)}"
+    if "Your Article is live" in snapshot:
+        for match in STATUS_URL_RE.finditer(snapshot):
+            if match.group(1) == handle:
+                return f"https://x.com/{handle}/article/{match.group(2)}"
     return None
+
+
+def _normalize_text(text):
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _normalized_positions(snapshot, needle):
+    """Original-snapshot offsets where needle occurs, punctuation-blind."""
+    chars, index = [], []
+    for i, ch in enumerate(snapshot or ""):
+        if ch.isalnum():
+            chars.append(ch.lower())
+            index.append(i)
+        elif chars and chars[-1] != " ":
+            chars.append(" ")
+            index.append(i)
+    norm = "".join(chars)
+    target = _normalize_text(needle)
+    positions, start = [], 0
+    while target:
+        pos = norm.find(target, start)
+        if pos < 0:
+            break
+        positions.append(index[pos])
+        start = pos + len(target)
+    return positions
+
+
+def article_link_candidates(snapshot, handle):
+    """Distinct article/status links for handle in a snapshot."""
+    candidates, seen = [], set()
+    for regex, kind in ((ARTICLE_URL_RE, "article"),
+                        (STATUS_URL_RE, "status")):
+        for match in regex.finditer(snapshot or ""):
+            if match.group(1) != handle or match.group(2) in seen:
+                continue
+            seen.add(match.group(2))
+            candidates.append({
+                "id": match.group(2),
+                "pos": match.start(),
+                "kind": kind,
+                "url": f"https://x.com/{handle}/article/{match.group(2)}",
+            })
+    return sorted(candidates, key=lambda c: c["pos"])
+
+
+def extract_published_article(snapshot, handle, title, draft_id="",
+                              exclude_ids=()):
+    """(article_url, proof) from a Published-tab snapshot, or (None, proof).
+
+    The published entry links to /handle/article/<article_id>, and the
+    article id differs from the draft id (2026-12-15: draft
+    2132642414900686848, article 2132642690508398980), so matching on
+    edit/<draft_id> can never recover it. Anchor on the title instead
+    (exact, then punctuation/case-normalized) and take the closest
+    article/status link for the handle; a status id is the article id.
+    """
+    snapshot = snapshot or ""
+    candidates = [c for c in article_link_candidates(snapshot, handle)
+                  if c["id"] not in set(exclude_ids)]
+    anchors, proof = [], None
+    exact = [m.start() for m in re.finditer(re.escape(title), snapshot)] \
+        if title else []
+    if exact:
+        anchors, proof = exact, "title_exact"
+    elif title:
+        normalized = _normalized_positions(snapshot, title)
+        if normalized:
+            anchors, proof = normalized, "title_normalized"
+    if draft_id and draft_id in snapshot:
+        anchors.append(snapshot.index(draft_id))
+        proof = f"{proof}+draft_id" if proof else "draft_id"
+    if not candidates:
+        return None, f"{proof}_only" if proof else "no_match"
+    if anchors:
+        best = min(candidates,
+                   key=lambda c: min(abs(c["pos"] - a) for a in anchors))
+        distance = min(abs(best["pos"] - a) for a in anchors)
+        if distance <= 3000 or len(candidates) == 1:
+            return best["url"], f"{proof}+{best['kind']}_link"
+        return None, f"{proof}_link_too_far"
+    return None, "links_without_title"
 
 
 def choose_dialog_click(css_matches, dialog_present):
@@ -816,7 +909,109 @@ def wait_publish_outcome(cli, handle, timeout_secs=45):
         time.sleep(3)
 
 
-def click_publish_dialog(cli, handle, result):
+def recover_published_article(cli, pkg, handle, result, timeout_secs=90):
+    """Poll for the just-published article; return its URL or None.
+
+    The dialog click can publish while the editor page never shows live
+    evidence (2026-12-14 and 2026-12-15). Reload the editor once, then
+    poll the Published tab for up to timeout_secs, matching by title
+    (article id != draft id). A recovered URL is verified by opening
+    it and checking title + handle before it is trusted, so the caller
+    can continue with share post and Reply 1 in the same run. Never
+    clicks Publish.
+    """
+    started = time.time()
+    draft_id = result.get("draft_id") or ""
+    attempts, excluded = [], set()
+
+    def verified(article_url):
+        cli.open(article_url)
+        time.sleep(3)
+        _, snapshot = cli.state()
+        return pkg["title"][:40] in snapshot and handle in snapshot
+
+    def finish(article_url, proof):
+        result["verification"]["publish_recovery"] = {
+            "attempts": attempts,
+            "proof": proof,
+            "article_url": article_url,
+            "waited_secs": round(time.time() - started, 1),
+        }
+        if article_url:
+            result["incidents"].append(
+                "no live evidence on editor page; article recovered "
+                f"via {proof}, not clicking Publish again"
+            )
+        return article_url
+
+    # One editor reload: the live banner / article link may only render
+    # on a fresh load. Dialog is already gone on this path.
+    if draft_id:
+        try:
+            cli.open(f"https://x.com/compose/articles/edit/{draft_id}")
+            time.sleep(3)
+            url, snapshot = cli.state()
+            article_url = publish_live_evidence(url, snapshot, handle)
+            if not article_url and "Your Article is live" in snapshot:
+                article_url, _ = extract_published_article(
+                    snapshot, handle, pkg["title"], draft_id)
+            attempts.append({
+                "where": "editor_reload",
+                "elapsed_secs": round(time.time() - started, 1),
+                "article_url": article_url,
+            })
+            if article_url and verified(article_url):
+                return finish(article_url, "editor_reload")
+            if article_url:
+                excluded.add(article_url.rsplit("/", 1)[-1])
+        except BoxError as exc:
+            attempts.append({"where": "editor_reload", "error": str(exc)})
+
+    attempt = 0
+    while time.time() - started < timeout_secs:
+        attempt += 1
+        try:
+            cli.open("https://x.com/compose/articles?tab=published")
+            time.sleep(4)
+            url, snapshot = cli.state()
+            if pkg["title"] not in snapshot:
+                # ?tab=published may not switch tabs; click Published.
+                for role in ("tab", "button"):
+                    entries = visible_entries(
+                        cli.find(role=role, name="Published"))
+                    if entries:
+                        cli.click_ref(entries[0]["ref"])
+                        time.sleep(3)
+                        url, snapshot = cli.state()
+                        break
+            article_url, proof = extract_published_article(
+                snapshot, handle, pkg["title"], draft_id,
+                exclude_ids=excluded)
+            attempts.append({
+                "where": "published_tab",
+                "attempt": attempt,
+                "elapsed_secs": round(time.time() - started, 1),
+                "proof": proof,
+                "candidates": len(article_link_candidates(snapshot, handle)),
+                "article_url": article_url,
+            })
+            if article_url:
+                if verified(article_url):
+                    return finish(article_url, f"published_tab:{proof}")
+                excluded.add(article_url.rsplit("/", 1)[-1])
+                attempts[-1]["verify"] = "title/handle mismatch, excluded"
+        except BoxError as exc:
+            attempts.append({
+                "where": "published_tab", "attempt": attempt,
+                "elapsed_secs": round(time.time() - started, 1),
+                "error": str(exc),
+            })
+        if time.time() - started + 8 < timeout_secs:
+            time.sleep(8)
+    return finish(None, "not_found_after_poll")
+
+
+def click_publish_dialog(cli, pkg, handle, result):
     """Click the confirmation dialog's Publish exactly as needed.
 
     CSS submit selector first (verified matches_n 1 inside the dialog),
@@ -881,41 +1076,28 @@ def click_publish_dialog(cli, handle, result):
             break
         # Dialog still open and nothing live: one more method may run.
     # Dialog gone, no live evidence on the editor page: the article may
-    # still have published (2026-12-14: editor URL never changed, but
-    # the Published tab listed it). Check there before reporting
-    # unknown; never click Publish again on this path.
+    # still have published (2026-12-14 and 2026-12-15: editor URL never
+    # changed, Published tab listed it minutes later). Poll recovery
+    # before reporting unknown; never click Publish again. If the
+    # dialog is still provably open, nothing was submitted: report
+    # unknown without navigating away from it.
     try:
-        cli.open("https://x.com/compose/articles?tab=published")
-        time.sleep(4)
         url, snapshot = cli.state()
-        draft_id = result.get("draft_id") or ""
-        if draft_id and f"edit/{draft_id}" in snapshot:
-            cli.open(
-                f"https://x.com/compose/articles/edit/{draft_id}"
-                "?tab=published"
-            )
-            time.sleep(4)
+    except BoxError:
+        url, snapshot = "", ""
+    article_url = publish_live_evidence(url, snapshot, handle)
+    recovered_via = None
+    if not article_url and not publish_dialog_present(snapshot):
+        article_url = recover_published_article(cli, pkg, handle, result)
+        if article_url:
+            recovered_via = result["verification"]["publish_recovery"]["proof"]
             url, snapshot = cli.state()
-            article_url = publish_live_evidence(url, snapshot, handle)
-            if article_url:
-                result["verification"]["publish_dialog"] = {
-                    "methods_tried": methods_tried,
-                    "method_used": methods_tried[-1] if methods_tried else None,
-                    "recovered_via": "published_tab",
-                }
-                result["incidents"].append(
-                    "no live evidence on editor page; article found "
-                    "in Published tab, not clicking Publish again"
-                )
-                return article_url, url, snapshot
-    except BoxError as exc:
-        result["incidents"].append(f"published-tab check raised: {exc}")
     result["verification"]["publish_dialog"] = {
         "methods_tried": methods_tried,
-        "method_used": None,
+        "method_used": methods_tried[-1] if methods_tried else None,
+        "recovered_via": recovered_via,
     }
-    url, snapshot = cli.state()
-    return publish_live_evidence(url, snapshot, handle), url, snapshot
+    return article_url, url, snapshot
 
 
 def publish_article(cli, pkg, handle, result):
@@ -1005,13 +1187,17 @@ def publish_article(cli, pkg, handle, result):
     time.sleep(3)
     url, snapshot = cli.state()
     if publish_dialog_present(snapshot):
-        article_url, url, snapshot = click_publish_dialog(cli, handle, result)
+        article_url, url, snapshot = click_publish_dialog(
+            cli, pkg, handle, result)
     else:
         article_url, url, snapshot = wait_publish_outcome(cli, handle)
         result["verification"]["publish_dialog"] = {
             "methods_tried": [], "method_used": None,
             "note": "no confirmation dialog observed",
         }
+        if not article_url and not publish_dialog_present(snapshot):
+            article_url = recover_published_article(
+                cli, pkg, handle, result)
     if not article_url:
         # 'Your Article is live' without a URL in state: look for the
         # article/status link once, still without clicking anything.
@@ -1261,6 +1447,56 @@ def self_test():
               "https://x.com/compose/articles/edit/789",
               "Publish Article", "MingluL19015"),
           None)
+    check("live_evidence_relative_article_link",
+          publish_live_evidence(
+              "https://x.com/compose/articles/edit/789",
+              "View post /MingluL19015/article/321", "MingluL19015"),
+          "https://x.com/MingluL19015/article/321")
+    check("live_evidence_other_handle_ignored",
+          publish_live_evidence(
+              "", "/someoneelse/article/321", "MingluL19015"),
+          None)
+    # Published-tab recovery: article id differs from draft id, entry
+    # links relative, title is the anchor (2026-12-15 evidence).
+    title = "Dec 14: Lead plus cheap partner beat model routing by 12 points"
+    published_snapshot = (
+        "Published " + title + " 5m ago "
+        "/MingluL19015/article/2132642690508398980 "
+        "Older piece /MingluL19015/article/111"
+    )
+    check("recover_title_exact_id_mismatch",
+          extract_published_article(
+              published_snapshot, "MingluL19015", title,
+              draft_id="2132642414900686848"),
+          ("https://x.com/MingluL19015/article/2132642690508398980",
+           "title_exact+article_link"))
+    check("recover_title_normalized_status_link",
+          extract_published_article(
+              "published dec 14 lead plus cheap partner beat model "
+              "routing by 12 points /MingluL19015/status/222",
+              "MingluL19015", title),
+          ("https://x.com/MingluL19015/article/222",
+           "title_normalized+status_link"))
+    check("recover_closest_link_wins",
+          extract_published_article(
+              "/MingluL19015/article/111 " + "x" * 500 + " " + title
+              + " /MingluL19015/article/222",
+              "MingluL19015", title)[0],
+          "https://x.com/MingluL19015/article/222")
+    check("recover_no_title_no_guess",
+          extract_published_article(
+              "/MingluL19015/article/111 /MingluL19015/article/222",
+              "MingluL19015", title),
+          (None, "links_without_title"))
+    check("recover_title_only_no_link",
+          extract_published_article(
+              "Published " + title, "MingluL19015", title),
+          (None, "title_exact_only"))
+    check("recover_excluded_id_skipped",
+          extract_published_article(
+              published_snapshot, "MingluL19015", title,
+              exclude_ids={"2132642690508398980"})[0],
+          "https://x.com/MingluL19015/article/111")
     ok = all(case["ok"] for case in cases)
     print(json.dumps(
         {"status": "self_test_ok" if ok else "self_test_failed",

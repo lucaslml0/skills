@@ -186,6 +186,34 @@ path. Self-test PASS (16 cases) and dry-run PASS on the 2026-12-14
 package after the fix; the fixed publish path itself has not been
 live-run yet, watch its first run.
 
+Third scripted publish, 2026-12-15 (Perplexity collaboration): the CSS
+dialog click published, but again no live evidence appeared on the
+editor page and the Published-tab recovery did not recover it, so the
+script stopped unknown before share/reply; manual inspection found a
+single Published entry, verified the article live, and posted
+share/reply once each. Root cause in the recovery code: it checked
+the Published tab exactly once and required `edit/<draft_id>` in the
+snapshot, but a published entry links to
+`/handle/article/<article_id>` and the article id differs from the
+draft id (draft 2132642414900686848, article 2132642690508398980);
+snapshot links are also relative, which the old article-URL regex
+(absolute `https://x.com/...` only) never matched. Recovery now:
+reload the editor once, then poll the Published tab for up to 90s
+(clicking the Published tab if `?tab=published` does not switch),
+anchor on the title (exact, then punctuation/case-normalized), take
+the closest article/status link for the handle (status id equals
+article id), verify the recovered URL by opening it and checking
+title + handle, then continue with share post and Reply 1 in the same
+run. Attempts and proof are recorded as
+`verification.publish_recovery`; Publish is never re-clicked, and
+unknown is reported only after the full poll finds nothing. Re-tested
+2026-12-15: self-test PASS (24 cases, incl. title-exact with id
+mismatch, normalized title, closest-link, no-title no-guess), dry-run
+PASS on the 2026-12-15 package, `--publish` on it refused as already
+published, live `--check --power-cycle` check_ok with final suspended
+and no draft. The recovery path itself has not been live-run yet;
+watch its first run.
+
 ## Publish an X Article: the manual flow the script encodes
 
 Generate the local package and pass the content gate first; never start
@@ -251,10 +279,14 @@ immediately before the click, never a reused ref. After clicking, wait
 up to 45s for live evidence ("Your Article is live", article/status
 URL) before any second click; click again only if the dialog is still
 provably open with nothing live. If the dialog is gone but the editor
-page shows no live evidence, check the Published tab for the draft
-before calling the outcome unknown: on 2026-12-14 the article had
-published and was listed there while the editor URL never changed.
-Never click Publish again on that path. Success navigates to the public
+page shows no live evidence, do not call the outcome unknown yet: on
+2026-12-14 and 2026-12-15 the article had published while the editor
+URL never changed. Reload the editor once, then poll the Published
+tab for up to 90s and match by title, not draft id: the published
+entry links to `/handle/article/<article_id>`, the article id differs
+from the draft id, and snapshot links are relative. Verify the
+recovered URL opens with the title and handle, then continue with
+share/reply. Never click Publish again on that path. Success navigates to the public
 `https://x.com/<handle>/article/<id>` URL. Verify the article page shows
 the title and handle, and the Published tab lists it, before sharing. On
 any unknown outcome stop and inspect state; never click Publish again
