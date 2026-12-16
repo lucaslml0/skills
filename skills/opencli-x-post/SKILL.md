@@ -166,6 +166,12 @@ warning, `--publish` on it refused as already published, live
 (suspended -> running -> suspended, final suspended, no draft
 created). The fixed publish path itself has not been live-run yet;
 watch its first run.
+2026-12-16: login check now polls Articles page state up to 30s and
+reports landed URL + snapshot excerpt on failure. That exposed
+https://x.com/account/access security verification on the android box
+(likely from the previous evening invite round), blocking publish with
+no draft created. Treat account/access as an owner-clears-verification
+blocker, not a script retry problem.
 
 Second scripted publish, 2026-12-14 (Ponytail 5): autosave proof
 `drafts_list_persisted` worked, but the dialog CSS click raised

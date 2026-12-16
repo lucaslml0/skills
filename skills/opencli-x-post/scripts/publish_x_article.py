@@ -640,14 +640,23 @@ def visible_entries(entries):
 
 def check_login(cli, handle):
     cli.open("https://x.com/compose/articles")
-    time.sleep(3)
-    url, snapshot = cli.state()
-    if "/i/jf/onboarding" in url or "mode=login" in url or "/login" in url:
-        raise BoxError(f"X is not logged in on this box (landed on {url})")
+    url, snapshot = "", ""
+    # Poll: after a box resume the Articles page can render before the
+    # account sidebar (which carries the handle) appears. A single
+    # 3-second state read false-failed check on 2026-12-16.
+    for _ in range(15):
+        time.sleep(2)
+        url, snapshot = cli.state()
+        if "/i/jf/onboarding" in url or "mode=login" in url or "/login" in url:
+            raise BoxError(f"X is not logged in on this box (landed on {url})")
+        if not handle or handle in snapshot:
+            break
     if handle and handle not in snapshot:
+        excerpt = " ".join((snapshot or "").split())[:300]
         raise BoxError(
-            f"expected handle @{handle} not found in Articles page state; "
-            "wrong account or not logged in"
+            f"expected handle @{handle} not found in Articles page state "
+            f"after 30s poll; wrong account or not logged in; url={url}; "
+            f"snapshot_excerpt={excerpt!r}"
         )
     return {"articles_url": url, "handle_verified": handle,
             "drafts_list": "Your drafts live here" in snapshot or "Drafts" in snapshot}
