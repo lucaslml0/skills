@@ -1,0 +1,5 @@
+name: "12306-ticket-grab"
+title: "12306 抢票/盯票（查余票、备选方案、余票监控、浏览器预订）"
+description: "Zero-dependency Python helper for China Railway 12306: direct-train availability and prices, multi-date/multi-station fallback plans, and ticket watching with jitter/backoff and deduped alerts. Query-only — no login, no stored credentials, no captcha bypass, no payment; booking finishes in the user's own logged-in 12306 tab with the user confirming passengers and payment."
+category: "Travel"
+include_in_prompt: false

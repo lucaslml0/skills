@@ -8,6 +8,7 @@ ren 的 Muse skills 库：可复用的 agent 技能，每个 skill 一个目录�
 - **bitwarden**：用 Bitwarden CLI（bw）登自建 Vaultwarden，查密码、存密码，含自签证书和沙盒代理的走法。
 - **cloud-mail**：用 Cloud Mail REST API 读写 ren 的 mail.520141025.xyz 邮箱、管 @520141025.xyz 地址，账号密码从 Vaultwarden lucas 组织 mail 集合读，含 token 401 抖动重试和浏览器 UA 的走法。附 `bin/cloud-mail.py` helper。
 - **workbench-new-agent-onboarding**：把一个新子 Agent 接入 xinwen-workbench 工作台：Tailscale 进网、专用 SSH 密钥、ROSTER 与工位、工单 30 分钟轮询、工作日 09:30-23:00 聊天 1 分钟轮询、额度 30 分钟上报（固定 as_of/note/pct/reset 格式）、默认头像，四段提示词全文照抄可用，含入职验收清单；每个占位符逐一停下来等主人确认。
+- **12306-ticket-grab**：12306 抢票/盯票。零依赖 Python helper 直连官方查询接口查余票/票价、多日期多站备选方案、余票监控（抖动退避、去重提醒），有票带到已登录 tab 预订；只查不代买，不登录、不存密码、不绕验证码、不代支付。附 `bin/12306.py`。
 
 ## Connectors
 
@@ -27,9 +28,16 @@ ren 的 Muse skills 库：可复用的 agent 技能，每个 skill 一个目录�
     │   ├── SKILL.md
     │   └── bin/
     │       └── cloud-mail.py
-    └── workbench-new-agent-onboarding/
+    ├── workbench-new-agent-onboarding/
+    │   ├── SKILL.md
+    │   └── skill.yaml
+    └── 12306-ticket-grab/
         ├── SKILL.md
-        └── skill.yaml
+        ├── skill.yaml
+        ├── bin/
+        │   └── 12306.py
+        └── tests/
+            └── test_parse.py
 ```
 
 ## 安装
@@ -39,6 +47,7 @@ npx skills add lucaslml0/skills --skill opencli-x-post
 npx skills add lucaslml0/skills --skill bitwarden
 npx skills add lucaslml0/skills --skill cloud-mail
 npx skills add lucaslml0/skills --skill workbench-new-agent-onboarding
+npx skills add lucaslml0/skills --skill 12306-ticket-grab
 ```
 
 也可以直接把 `skills/<名字>/` 目录复制到 agent 的 skills 目录下使用。
