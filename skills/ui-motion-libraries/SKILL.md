@@ -2,11 +2,16 @@
 name: ui-motion-libraries
 description: "UI 动效美化选型与实现：Liquid Glass React、Motion、NumberFlow、dnd kit、Animate UI、React Bits、Magic UI、Bézier Easing 八个开源库的核心用法、许可证、安装、适用场景、缓动规范，以及单文件内嵌零外部请求时的原生降级做法。Trigger on: 美化UI、动效、动画、液态玻璃、数字滚动、拖拽排序、微交互、缓动、spring、layout animation、landing page polish。"
 argument-hint: "[场景: glass|layout|number|drag|switch|text|background|micro] [目标页面]"
+version: 1.1.0
 ---
 
 # UI Motion Libraries — 八库选型与实现
 
-来源：ren 2026-12-30 贴的清单，逐库核官方 GitHub（2026-12-30）。原则：**先看项目栈再选库**——React+构建工具才装 npm 包；shadcn 项目优先 copy-in 组件；单文件/零外部请求页面一律用文末原生降级，不引 CDN、不引外部字体/图片。
+来源：ren 2026-12-30 贴的清单，逐库核官方 GitHub（2026-12-30）。
+
+**硬约束（luo 规矩，2026-12-31 经 Rumi 转告、ren 2027-01-01 确认）：页面一律使用中文。**所有页面可见文案——标题、按钮、标签、提示、空状态、报错、占位符、aria-label——一律中文；专有名词（如产品名、库名、人名）与代码标识（变量名、类名、API 字段、命令）除外。交付前逐页扫一遍英文残留，汇报时确认已清。存量页面英文文案按派单逐步改，不擅自大改已验收页。
+
+原则：**先看项目栈再选库**——React+构建工具才装 npm 包；shadcn 项目优先 copy-in 组件；单文件/零外部请求页面一律用文末原生降级，不引 CDN、不引外部字体/图片。
 
 ## 选型表
 
@@ -116,4 +121,5 @@ const ease = BezierEasing(0.22, 1, 0.36, 1) // x∈[0,1] → y
 1. 看栈：React? shadcn? Tailwind? 单文件? 据此从选型表定 1–2 个库，不全装。
 2. 核许可证与依赖（Commons Clause 两库不可转售组件本身；重依赖先确认）。
 3. 先做静态版式与状态，再叠动效；每加一个动效验：reduced-motion、移动端触摸、文字对比、布局不跳。
-4. 汇报时写明用了哪个库/哪种降级、关键参数（时长/曲线/spring）、未验项（如 Safari 折射缺失）。
+4. 交付前扫页面文案：可见文案一律中文（专有名词/代码标识除外），英文残留清零。
+5. 汇报时写明用了哪个库/哪种降级、关键参数（时长/曲线/spring）、未验项（如 Safari 折射缺失）。
